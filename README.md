@@ -1,3 +1,5 @@
+> **Retired (30 Nov 2026).** No longer in use: counts and invoices now go to the web app ([HealthRecords](https://github.com/hlaolil/HealthRecords)) as spreadsheets.
+
 # NMC Pharmacy Stock Take (Android)
 
 A phone companion to the NMC pharmacy web app. You count shelf by shelf on the phone,
