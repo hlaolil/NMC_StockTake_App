@@ -14,7 +14,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
       - name: Check the plain-Java core
         run: |
           javac -d build/corecheck app/src/main/java/com/nmc/stocktake/core/*.java tools/CoreCheck.java
