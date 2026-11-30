@@ -97,29 +97,65 @@ class WebLink(context: Context) {
     suspend fun send(csv: String): String =
         JSONObject(call("POST", "/api/phone/counts", csv)).optString("message", "Sent.")
 
-    class Refused(message: String) : Exception(message)
+    data class Label(val batch: String, val expiry: String, val sure: Boolean, val note: String)
 
-    private suspend fun call(method: String, path: String, body: String?): String = withContext(Dispatchers.IO) {
+    /** Have the web app read a photo of an invoice (or a PDF page) with Claude.
+     *  Throws NotSetUp when the web app has no Claude key, Refused otherwise. */
+    suspend fun readInvoice(jpeg: ByteArray): List<com.nmc.stocktake.core.InvoiceReader.Line> {
+        val j = try {
+            JSONObject(call("POST", "/api/phone/read-invoice", jpeg, "image/jpeg", readTimeoutMs = 100_000))
+        } catch (e: Refused) {
+            if (e.status == 503) throw NotSetUp(e.message ?: "") else throw e
+        }
+        val arr = j.optJSONArray("lines") ?: return emptyList()
+        return (0 until arr.length()).map {
+            val l = arr.getJSONObject(it)
+            com.nmc.stocktake.core.InvoiceReader.Line(l.optString("code"), l.optString("name"),
+                l.optString("qty"), l.optString("price"), l.optString("total"))
+        }
+    }
+
+    /** Have the web app read a label photo with Claude. Throws NotSetUp when
+     *  the web app has no Claude key, Refused when it cannot be reached. */
+    suspend fun readLabel(jpeg: ByteArray, item: String): Label {
+        val j = try {
+            JSONObject(call("POST", "/api/phone/read-label?item=" + URLEncoder.encode(item, "UTF-8"),
+                jpeg, "image/jpeg", readTimeoutMs = 30_000))
+        } catch (e: Refused) {
+            if (e.status == 503) throw NotSetUp(e.message ?: "") else throw e
+        }
+        return Label(j.optString("batch"), j.optString("expiry"), j.optBoolean("sure"), j.optString("note"))
+    }
+
+    open class Refused(message: String, val status: Int = 0) : Exception(message)
+    class NotSetUp(message: String) : Refused(message, 503)
+
+    private suspend fun call(method: String, path: String, body: String?): String =
+        call(method, path, body?.toByteArray(Charsets.UTF_8), "text/csv; charset=utf-8")
+
+    private suspend fun call(
+        method: String, path: String, body: ByteArray?, contentType: String, readTimeoutMs: Int = 60_000,
+    ): String = withContext(Dispatchers.IO) {
         val addr = address ?: throw Refused("This phone is not linked to the web app")
         val conn = (URL(addr + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 15_000
-            readTimeout = 60_000
+            readTimeout = readTimeoutMs
             setRequestProperty("Authorization", "Bearer $key")
             setRequestProperty("Accept", "application/json, text/csv")
             if (body != null) {
                 doOutput = true
-                setRequestProperty("Content-Type", "text/csv; charset=utf-8")
+                setRequestProperty("Content-Type", contentType)
             }
         }
         try {
-            if (body != null) conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (body != null) conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
             if (code !in 200..299) {
                 val msg = try { JSONObject(text).optString("message") } catch (e: Exception) { "" }
-                throw Refused(msg.ifBlank { "The web app answered $code" })
+                throw Refused(msg.ifBlank { "The web app answered $code" }, code)
             }
             text.removePrefix("\uFEFF")
         } catch (e: IOException) {

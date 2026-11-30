@@ -19,6 +19,8 @@ import com.nmc.stocktake.core.InvoiceReader
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.nmc.stocktake.core.LabelReader
+import com.nmc.stocktake.data.WebLink
+import java.io.ByteArrayOutputStream
 
 /**
  * Reads the text on a label photo with ML Kit (on the phone, no signal
@@ -34,9 +36,78 @@ object OcrProcessor {
     private val codes = BarcodeScanning.getClient(BarcodeScannerOptions.Builder()
         .setBarcodeFormats(Barcode.FORMAT_DATA_MATRIX, Barcode.FORMAT_QR_CODE, Barcode.FORMAT_CODE_128).build())
 
-    /** fromCode: the batch and expiry came from the 2D code, not the print. */
+    /** fromCode: the batch and expiry came from the 2D code, not the print.
+     *  reader: "claude" or "phone"; note: what Claude was unsure of, or why the phone read it. */
     data class LabelResult(val batch: String, val expiry: String, val rawText: String,
-                           val barcode: String = "", val fromCode: Boolean = false)
+                           val barcode: String = "", val fromCode: Boolean = false,
+                           val reader: String = "phone", val sure: Boolean = false, val note: String = "")
+
+    // ---- With Claude, through the web app ---------------------------------
+    // The phone's text reader misreads small, shiny, embossed or curved print
+    // and loses the rows of an invoice. Linked to the web app (and the web app
+    // given a Claude key), the photo is read by Claude there instead. Without
+    // that - no link, no signal, no key - the phone reads it as before.
+
+    /** A label: the 2D code first (exact, on the phone), then Claude, then the phone's reader. */
+    suspend fun readLabel(photo: Bitmap, item: String, web: WebLink): LabelResult {
+        val image = InputImage.fromBitmap(photo, 0)
+        val gs1 = twoDCode(image)
+        if (gs1 != null && gs1.batch.isNotBlank() && gs1.expiry.isNotBlank())
+            return LabelResult(gs1.batch, gs1.expiry, "", gs1.gtin, true)
+        var why = ""
+        if (web.isLinked) {
+            try {
+                val r = web.readLabel(jpeg(photo), item)
+                return LabelResult(
+                    batch = gs1?.batch?.takeIf { it.isNotBlank() } ?: r.batch,
+                    expiry = gs1?.expiry?.takeIf { it.isNotBlank() } ?: r.expiry,
+                    rawText = "", barcode = gs1?.gtin ?: "", fromCode = false,
+                    reader = "claude", sure = r.sure, note = r.note)
+            } catch (e: WebLink.NotSetUp) {
+                why = "Claude is not set up on the web app"
+            } catch (e: WebLink.Refused) {
+                why = e.message ?: "Claude could not be reached"
+            }
+        }
+        return suspendCancellableCoroutine<LabelResult> { cont ->
+            read(image, { cont.resume(it) }, { cont.resumeWithException(IllegalArgumentException(it)) }, onFinally = {})
+        }.copy(note = why)
+    }
+
+    /** Lines of an invoice photo or PDF page, and who read them ("" when Claude did, else why not). */
+    data class InvoiceRead(val lines: List<InvoiceReader.Line>, val why: String)
+
+    suspend fun readInvoicePhoto(photo: Bitmap, web: WebLink): InvoiceRead {
+        var why = ""
+        if (web.isLinked) {
+            try {
+                return InvoiceRead(web.readInvoice(jpeg(photo, 2400)), "")
+            } catch (e: WebLink.NotSetUp) {
+                why = "Claude is not set up on the web app"
+            } catch (e: WebLink.Refused) {
+                why = e.message ?: "Claude could not be reached"
+            }
+        }
+        return InvoiceRead(readInvoicePage(InputImage.fromBitmap(photo, 0)), why)
+    }
+
+    private suspend fun twoDCode(image: InputImage): Gs1? = suspendCancellableCoroutine { cont ->
+        codes.process(image).addOnCompleteListener { found ->
+            cont.resume(if (found.isSuccessful)
+                found.result.firstNotNullOfOrNull { b -> b.rawValue?.let { Gs1.parse(it) } } else null)
+        }
+    }
+
+    /** Small enough to send quickly on a weak signal, large enough for fine print. */
+    private fun jpeg(photo: Bitmap, maxSide: Int = 1600): ByteArray {
+        val longest = maxOf(photo.width, photo.height)
+        val scaled = if (longest <= maxSide) photo else Bitmap.createScaledBitmap(
+            photo, photo.width * maxSide / longest, photo.height * maxSide / longest, true)
+        return ByteArrayOutputStream().use { out ->
+            scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            out.toByteArray()
+        }
+    }
 
     fun read(image: InputImage, onDone: (LabelResult) -> Unit, onFail: (String) -> Unit, onFinally: () -> Unit) {
         codes.process(image)
@@ -86,7 +157,7 @@ object OcrProcessor {
      * supplier sent: each page is drawn as a picture and read like a photo,
      * on the phone. Throws IllegalArgumentException with a plain reason.
      */
-    suspend fun readInvoicePdf(context: Context, uri: Uri): List<InvoiceReader.Line> {
+    suspend fun readInvoicePdf(context: Context, uri: Uri, web: WebLink? = null): InvoiceRead {
         val pages = withContext(Dispatchers.IO) {
             val fd = try {
                 context.contentResolver.openFileDescriptor(uri, "r")
@@ -112,11 +183,15 @@ object OcrProcessor {
         }
         if (pages.isEmpty()) throw IllegalArgumentException("The PDF has no pages")
         val out = ArrayList<InvoiceReader.Line>()
+        var why = ""
         for (bmp in pages) {
-            out += readInvoicePage(InputImage.fromBitmap(bmp, 0))
+            val r = if (web != null && why.isEmpty()) readInvoicePhoto(bmp, web)
+                    else InvoiceRead(readInvoicePage(InputImage.fromBitmap(bmp, 0)), why)
+            out += r.lines
+            why = r.why       // once Claude is not reached, the rest of the pages are read on the phone
             bmp.recycle()
         }
-        return out
+        return InvoiceRead(out, if (web == null) "" else why)
     }
 
     private suspend fun readInvoicePage(image: InputImage): List<InvoiceReader.Line> =

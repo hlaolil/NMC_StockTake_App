@@ -290,21 +290,23 @@ class StockTakeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Lines read from one photo, added after those already read (a long invoice takes several). */
-    fun addInvoiceLines(lines: List<InvoiceReader.Line>) {
+    fun addInvoiceLines(lines: List<InvoiceReader.Line>, why: String = "") {
         val s = _state.value
         // The same line photographed twice (the photos overlap): kept once.
         val have = s.invoiceLines.map { it.toString() }.toSet()
         val fresh = lines.filter { it.toString() !in have }
         _state.value = s.copy(invoiceLines = s.invoiceLines + fresh,
-            message = "${fresh.size} line(s) read" + if (fresh.size < lines.size) ", ${lines.size - fresh.size} already had" else "")
+            message = "${fresh.size} line(s) read" + (if (web.isLinked && why.isEmpty()) " by Claude" else "") +
+                (if (fresh.size < lines.size) ", ${lines.size - fresh.size} already had" else "") +
+                (if (why.isNotEmpty()) " (on the phone: $why)" else "") + ". Check each against the invoice.")
     }
 
     /** A PDF of the invoice (scanned on a printer, or sent by the supplier), read page by page on the phone. */
     fun readInvoicePdf(uri: Uri) {
-        ask("Reading the PDF...") {
-            val lines = com.nmc.stocktake.ocr.OcrProcessor.readInvoicePdf(getApplication(), uri)
-            if (lines.isEmpty()) say("No invoice lines could be read from the PDF - scan it straight, at 200 dpi or more")
-            else addInvoiceLines(lines)
+        ask(if (web.isLinked) "Claude is reading the PDF..." else "Reading the PDF...") {
+            val r = com.nmc.stocktake.ocr.OcrProcessor.readInvoicePdf(getApplication(), uri, web)
+            if (r.lines.isEmpty()) say("No invoice lines could be read from the PDF - scan it straight, at 200 dpi or more")
+            else addInvoiceLines(r.lines, r.why)
         }
     }
 

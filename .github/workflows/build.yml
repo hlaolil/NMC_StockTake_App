@@ -1,0 +1,27 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Check the plain-Java core
+        run: |
+          javac -d build/corecheck app/src/main/java/com/nmc/stocktake/core/*.java tools/CoreCheck.java
+          java -cp build/corecheck CoreCheck
+      - name: Build the APK
+        run: ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nmc-stocktake-apk
+          path: app/build/outputs/apk/debug/*.apk

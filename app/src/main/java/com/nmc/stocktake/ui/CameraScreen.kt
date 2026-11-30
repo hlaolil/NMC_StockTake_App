@@ -2,10 +2,10 @@ package com.nmc.stocktake.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -25,13 +25,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.mlkit.vision.common.InputImage
+import com.nmc.stocktake.data.WebLink
 import com.nmc.stocktake.ocr.OcrProcessor
+import kotlinx.coroutines.launch
 
 /**
  * Point at the label, press Read Label. Asks for the camera the first time.
+ * Linked to the web app, Claude reads it there; otherwise the phone does.
  * The result goes back to the counting screen to be checked, never saved
- * straight away - a camera can misread.
+ * straight away - any reader can misread.
  */
 @Composable
 fun CameraScreen(
@@ -39,9 +41,12 @@ fun CameraScreen(
     onResult: (OcrProcessor.LabelResult) -> Unit,
     onCancel: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val web = remember { WebLink(context) }
     PhotoCamera(itemName, "Fill the frame with the batch and expiry print (or the square 2D code)",
-        "Read Label", "Reading the label...", onCancel) { image, done, fail ->
-        readImage(image, onDone = { done(); onResult(it) }, onFail = { fail(it) })
+        "Read Label", if (web.isLinked) "Claude is reading the label..." else "Reading the label...", onCancel) { photo ->
+        onResult(OcrProcessor.readLabel(photo, itemName, web))
+        null
     }
 }
 
@@ -52,20 +57,24 @@ fun CameraScreen(
 @Composable
 fun InvoiceCameraScreen(
     title: String,
-    onLines: (List<com.nmc.stocktake.core.InvoiceReader.Line>) -> Unit,
+    onLines: (List<com.nmc.stocktake.core.InvoiceReader.Line>, String) -> Unit,
     onCancel: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val web = remember { WebLink(context) }
     PhotoCamera(title, "Hold the phone flat over the invoice so the lines run straight across. " +
             "A long invoice: one part at a time.",
-        "Read Invoice", "Reading the invoice...", onCancel) { image, done, fail ->
-        readInvoiceImage(image, onDone = { done(); onLines(it) }, onFail = { fail(it) })
+        "Read Invoice", if (web.isLinked) "Claude is reading the invoice..." else "Reading the invoice...", onCancel) { photo ->
+        val r = OcrProcessor.readInvoicePhoto(photo, web)
+        if (r.lines.isEmpty()) "No invoice lines could be read - hold the phone flat and closer, with good light"
+        else { onLines(r.lines, r.why); null }
     }
 }
 
 @Composable
 private fun PhotoCamera(
     title: String, hint: String, button: String, busyText: String, onCancel: () -> Unit,
-    onPhoto: (ImageProxy, done: () -> Unit, fail: (String) -> Unit) -> Unit,
+    onPhoto: suspend (Bitmap) -> String?,      // null when done, else what went wrong
 ) {
     val context = LocalContext.current
     var allowed by remember {
@@ -107,6 +116,7 @@ private fun PhotoCamera(
     }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     DisposableEffect(lifecycleOwner) {
         controller.bindToLifecycle(lifecycleOwner)
@@ -143,7 +153,19 @@ private fun PhotoCamera(
                         ContextCompat.getMainExecutor(context),
                         object : ImageCapture.OnImageCapturedCallback() {
                             override fun onCaptureSuccess(image: ImageProxy) {
-                                onPhoto(image, { busy = false }, { busy = false; problem = it })
+                                val photo = try { upright(image) } catch (e: Exception) { null } finally { image.close() }
+                                if (photo == null) {
+                                    busy = false
+                                    problem = "The photo was empty - try again"
+                                    return
+                                }
+                                scope.launch {
+                                    val trouble = try { onPhoto(photo) } catch (e: Exception) {
+                                        e.message ?: "The photo could not be read"
+                                    }
+                                    busy = false
+                                    problem = trouble
+                                }
                             }
 
                             override fun onError(exception: ImageCaptureException) {
@@ -158,37 +180,11 @@ private fun PhotoCamera(
     }
 }
 
-@OptIn(ExperimentalGetImage::class)
-private fun readImage(
-    proxy: ImageProxy,
-    onDone: (OcrProcessor.LabelResult) -> Unit,
-    onFail: (String) -> Unit,
-) {
-    val media = proxy.image
-    if (media == null) {
-        proxy.close()
-        onFail("The photo was empty - try again")
-        return
-    }
-    val input = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-    OcrProcessor.read(input, onDone, onFail, onFinally = { proxy.close() })
-}
-
-@OptIn(ExperimentalGetImage::class)
-private fun readInvoiceImage(
-    proxy: ImageProxy,
-    onDone: (List<com.nmc.stocktake.core.InvoiceReader.Line>) -> Unit,
-    onFail: (String) -> Unit,
-) {
-    val media = proxy.image
-    if (media == null) {
-        proxy.close()
-        onFail("The photo was empty - try again")
-        return
-    }
-    val input = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-    OcrProcessor.readInvoice(input, { lines ->
-        if (lines.isEmpty()) onFail("No invoice lines could be read - hold the phone flat and closer, with good light")
-        else onDone(lines)
-    }, onFail, onFinally = { proxy.close() })
+/** The photo the right way up, as the person held the phone. */
+private fun upright(proxy: ImageProxy): Bitmap {
+    val bitmap = proxy.toBitmap()
+    val turn = proxy.imageInfo.rotationDegrees
+    if (turn == 0) return bitmap
+    val m = Matrix().apply { postRotate(turn.toFloat()) }
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
 }
